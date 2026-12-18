@@ -20,7 +20,7 @@ Para instrucciones de instalación, despliegue y uso, ver [`COMO_USAR.md`](COMO_
 
 ## Tecnología
 
-Solo HTML, CSS y JavaScript vanilla. Sin frameworks, sin build, sin backend. Una única dependencia externa: [jsPDF](https://github.com/parallax/jsPDF) cargado desde CDN.
+Solo HTML, CSS y JavaScript vanilla. Sin frameworks, sin build, sin backend. Una única dependencia externa: [jsPDF](https://github.com/parallax/jsPDF), servida desde el propio repositorio (`vendor/`).
 
 ## Estructura
 

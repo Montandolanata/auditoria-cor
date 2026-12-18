@@ -21,7 +21,7 @@
    solo cuando hay un cambio en el propio sw.js (por ejemplo, nuevos
    assets a cachear o cambios en la estrategia).
    ------------------------------------------------------------------ */
-const APP_VERSION = 'v1.4.1';
+const APP_VERSION = 'v1.5.0';
 const CACHE = 'cor-audit-' + APP_VERSION;
 
 // Archivos "vivos": estrategia stale-while-revalidate.

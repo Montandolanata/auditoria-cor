@@ -82,6 +82,19 @@ La app también solicita "almacenamiento persistente" al sistema para que el nav
 
 La app detecta cuando hay una versión nueva publicada. Verás un banner verde en la parte superior con un botón **"Recargar"**. Pulsándolo cargas la versión nueva sin perder datos. Si no quieres actualizar en ese momento, basta con ignorarlo.
 
+## Novedades de la v1.5.0
+
+- El botón o gesto **"atrás" del móvil** vuelve a la pantalla anterior (o cierra la ventana abierta) en lugar de salir de la app.
+- Al salir de una auditoría ya no se pregunta si guardar: todo se guarda solo, también si la app pasa a segundo plano.
+- "Nueva auditoría" ya no deja entradas vacías en el Histórico si sales sin tocar nada.
+- Las fotos se pueden **hacer con la cámara o elegir de la galería**, y se pueden añadir varias de golpe.
+- Quitar una foto pide confirmación, para no borrar evidencias por un toque accidental.
+- **Aviso de copia de seguridad** en la pantalla de inicio si hay auditorías sin copia desde hace más de 7 días.
+- PDF: las observaciones con emojis o flechas ya no salen ilegibles, las fotos verticales no se deforman, los ítems con muchas fotos pasan de página correctamente y el pie indica "Página X de N".
+- Fechas en formato español (dd/mm/aaaa) en el Histórico, el Resumen y el PDF.
+- Al cambiar el PIN se puede cancelar.
+- Correcciones: el % de conformidad del Resumen ya no sale como "NaN%" sin respuestas SÍ/NO, y el Histórico muestra de forma segura nombres de hotel con caracteres especiales.
+
 ## Próximas mejoras posibles
 
 - Convertir la PWA en APK firmada (con PWABuilder).
