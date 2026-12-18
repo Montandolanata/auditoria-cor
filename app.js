@@ -219,7 +219,13 @@ function showQuotaError(){
 }
 
 /* --------------------- Navegación --------------------- */
-function goView(name){
+function goView(name, opts = {}){
+  // Cada vista distinta de "home" se apila en el historial del navegador para que
+  // el botón/gesto "atrás" de Android vuelva a la pantalla anterior en lugar de
+  // cerrar la app.
+  if (opts.push !== false && name !== 'home' && name !== state.view) {
+    try { history.pushState({ view: name }, ''); } catch(_) {}
+  }
   state.view = name;
   $$('.view').forEach(v => v.classList.remove('active'));
   $('#view-'+name).classList.add('active');
@@ -293,6 +299,22 @@ function triggerAutosave(immediate = false) {
   }
 }
 
+// Guarda en el acto cualquier cambio pendiente del autoguardado (debounce).
+async function flushPendingSave(){
+  clearTimeout(autosaveTimeout);
+  if (state.view === 'audit' && state.data && state.dirty) {
+    try { await saveAudit(true); } catch(_) {}
+  }
+}
+
+// Sale de la vista actual guardando antes lo pendiente (ya no preguntamos:
+// el autoguardado hace que "Salir sin guardar" no tenga sentido).
+async function leaveCurrentView(target){
+  await flushPendingSave();
+  if (target === 'history') renderHistory();
+  goView(target, { push: false });
+}
+
 /* --------------------- Auditoría: nuevo/cargar --------------------- */
 function emptyData(){
   const today = new Date();
@@ -315,16 +337,24 @@ function newAudit(){
   state.dirty = false;
   renderForm();
   goView('audit');
-  triggerAutosave(true); // Guardar borrador inicial inmediatamente
+  // No guardamos todavía: el borrador se crea con el primer cambio real.
+  // Así "Nueva auditoría" + "Atrás" no deja entradas vacías en el Histórico.
 }
 async function loadAudit(id){
   const a = await dbGet(id);
   if(!a){ toast('No se encontró la auditoría'); return; }
   state.id = a.id;
-  state.data = a.data;
+  state.data = Object.assign(emptyData(), a.data || {});
+  if (!state.data.items || typeof state.data.items !== 'object') state.data.items = {};
   state.dirty = false;
   renderForm();
   goView('audit');
+}
+
+// "2026-05-26" -> "26/05/2026" (formato habitual en España).
+function formatDateES(iso){
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : (iso || '');
 }
 
 /* --------------------- Render del formulario --------------------- */
@@ -369,6 +399,8 @@ function renderForm(){
     section.items.forEach(it => {
       if(!state.data.items[it.id]) state.data.items[it.id] = { val:'', obs:'', photos:[] };
       const v = state.data.items[it.id];
+      if(!Array.isArray(v.photos)) v.photos = [];
+      if(typeof v.obs !== 'string') v.obs = '';
       const wrap = document.createElement('div');
       wrap.className = 'item';
       wrap.dataset.id = it.id;
@@ -380,11 +412,9 @@ function renderForm(){
           <label class="na"><input type="radio" name="${it.id}" value="na" ${v.val==='na'?'checked':''}>N/A</label>
         </div>
         <div class="obs"><textarea class="auto-grow" placeholder="Observaciones / acciones...">${escapeHtml(v.obs)}</textarea></div>
-        <div class="photos">
-          ${v.photos.map((src,i)=>`<div class="photo"><img src="${src}" data-pidx="${i}"><button type="button" data-rm="${i}">×</button></div>`).join('')}
-          <label class="addphoto" title="Añadir foto">+<input type="file" accept="image/*" capture="environment"></label>
-        </div>`;
+        <div class="photos"></div>`;
       card.appendChild(wrap);
+      rerenderPhotos(it.id, wrap);
 
       // listeners
       wrap.querySelectorAll('input[type=radio]').forEach(r => {
@@ -398,35 +428,6 @@ function renderForm(){
         v.obs = e.target.value; 
         autoGrowTextarea(e.target);
         triggerAutosave(); // Guardado debounced al escribir
-      });
-      wrap.querySelector('input[type=file]').addEventListener('change', async e => {
-        const file = e.target.files[0]; if(!file) return;
-        const dataUrl = await readAndResize(file, 1280, 0.72);
-        v.photos.push(dataUrl);
-        try {
-          await saveAudit(true); // Guardado inmediato de foto
-          // Re-render PARCIAL: solo el bloque de fotos de este ítem, no todo el formulario.
-          // Así no se pierde el foco del textarea ni se redibuja la firma.
-          rerenderPhotos(it.id);
-        } catch(err) {
-          // Si no cabe la foto, deshacer el push para no engañar a la usuaria.
-          v.photos.pop();
-          // showQuotaError ya se invocó dentro de dbPut.
-        }
-      });
-      wrap.querySelectorAll('button[data-rm]').forEach(btn => {
-        btn.addEventListener('click', async () => {
-          const idx = Number(btn.dataset.rm);
-          v.photos.splice(idx,1);
-          await saveAudit(true); // Guardado inmediato al borrar foto
-          rerenderPhotos(it.id); // Re-render parcial, no todo el formulario.
-        });
-      });
-      wrap.querySelectorAll('.photo img').forEach(img => {
-        img.style.cursor = 'zoom-in';
-        img.addEventListener('click', () => {
-          openLightbox(img.src);
-        });
       });
     });
     cont.appendChild(card);
@@ -481,45 +482,66 @@ function autoGrowTextarea(el) {
    - reinicializar todos los listeners
    - el "flash" visual de un re-render completo
    ------------------------------------------------------------------------------------------- */
-function rerenderPhotos(itemId){
-  const wrap = document.querySelector(`.item[data-id="${itemId}"]`);
+function rerenderPhotos(itemId, wrapEl){
+  const wrap = wrapEl || document.querySelector(`.item[data-id="${itemId}"]`);
   if (!wrap) return;
   const v = state.data.items[itemId];
   if (!v) return;
   const photosEl = wrap.querySelector('.photos');
   if (!photosEl) return;
-  
-  // Reconstruir el HTML del bloque de fotos
+
+  // Sin capture="environment": así el móvil deja elegir entre hacer la foto
+  // con la cámara o adjuntar una que ya esté en la galería.
   photosEl.innerHTML = `
-    ${v.photos.map((src,i)=>`<div class="photo"><img src="${src}" data-pidx="${i}"><button type="button" data-rm="${i}">×</button></div>`).join('')}
-    <label class="addphoto" title="Añadir foto">+<input type="file" accept="image/*" capture="environment"></label>
+    ${v.photos.map((src,i)=>`<div class="photo"><img src="${escapeHtml(src)}" data-pidx="${i}" alt="Foto ${i+1}"><button type="button" data-rm="${i}" aria-label="Quitar foto">×</button></div>`).join('')}
+    <label class="addphoto" title="Añadir foto">+<input type="file" accept="image/*" multiple></label>
   `;
-  
+
   // Volver a enganchar listeners SOLO para este bloque (no tocamos textarea, radios ni firma).
   photosEl.querySelector('input[type=file]').addEventListener('change', async e => {
-    const file = e.target.files[0]; if(!file) return;
-    const dataUrl = await readAndResize(file, 1280, 0.72);
-    v.photos.push(dataUrl);
-    try {
-      await saveAudit(true);
-      rerenderPhotos(itemId);
-    } catch(err) {
-      v.photos.pop();
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length) return;
+    let added = 0;
+    for (const file of files) {
+      let dataUrl;
+      try {
+        dataUrl = await readAndResize(file, 1280, 0.72);
+      } catch (_) {
+        toast('No se pudo leer la imagen. Prueba con otra foto.', true);
+        continue;
+      }
+      v.photos.push(dataUrl);
+      try {
+        await saveAudit(true);
+        added++;
+      } catch (err) {
+        // Si no cabe la foto, deshacer el push para no engañar a la usuaria.
+        // showQuotaError ya se invocó dentro de dbPut.
+        v.photos.pop();
+        break;
+      }
     }
+    if (added) rerenderPhotos(itemId);
   });
   photosEl.querySelectorAll('button[data-rm]').forEach(btn => {
     btn.addEventListener('click', async () => {
+      const ok = await confirmModal({
+        title: 'Quitar foto',
+        message: '¿Seguro que quieres quitar esta foto de la auditoría?',
+        okText: 'Quitar',
+        danger: true
+      });
+      if (!ok) return;
       const idx = Number(btn.dataset.rm);
       v.photos.splice(idx,1);
-      await saveAudit(true);
+      try { await saveAudit(true); } catch (_) {}
       rerenderPhotos(itemId);
     });
   });
   photosEl.querySelectorAll('.photo img').forEach(img => {
     img.style.cursor = 'zoom-in';
-    img.addEventListener('click', () => {
-      openLightbox(img.src);
-    });
+    img.addEventListener('click', () => openLightbox(img.src));
   });
 }
 
@@ -527,10 +549,12 @@ function escapeHtml(s){ return (s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':
 
 /* --------------------- Foto: redimensionar para no saturar el almacenamiento --------------------- */
 function readAndResize(file, maxDim, quality){
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const r = new FileReader();
+    r.onerror = () => reject(r.error || new Error('No se pudo leer el archivo'));
     r.onload = e => {
       const img = new Image();
+      img.onerror = () => reject(new Error('Formato de imagen no soportado'));
       img.onload = () => {
         let { width, height } = img;
         if(width > height && width > maxDim){ height = height * maxDim/width; width = maxDim; }
@@ -662,15 +686,16 @@ async function renderHistory(){
   }
   cont.innerHTML = '';
   all.forEach(a => {
-    const d = a.data;
+    const d = a.data || {};
+    const items = d.items || {};
     let si=0,no=0,na=0,total=0;
-    CHECKLIST.forEach(s => s.items.forEach(it => { total++; const v=d.items[it.id]?.val; if(v==='si')si++; else if(v==='no')no++; else if(v==='na')na++; }));
+    CHECKLIST.forEach(s => s.items.forEach(it => { total++; const v=items[it.id]?.val; if(v==='si')si++; else if(v==='no')no++; else if(v==='na')na++; }));
     const el = document.createElement('div');
     el.className = 'history-item';
     el.innerHTML = `
       <div style="flex:1;min-width:0">
-        <div class="date">${d.date || '(sin fecha)'} · ${d.hotel}</div>
-        <div class="meta">${d.auditor} · ✓ ${si} ✗ ${no} N/A ${na} · ${si+no+na}/${total} completados</div>
+        <div class="date">${escapeHtml(formatDateES(d.date) || '(sin fecha)')} · ${escapeHtml(d.hotel || '(sin hotel)')}</div>
+        <div class="meta">${escapeHtml(d.auditor || '')} · ✓ ${si} ✗ ${no} N/A ${na} · ${si+no+na}/${total} completados</div>
       </div>
       <div class="badge">Abrir</div>
       <button class="delete-btn" title="Borrar auditoría">🗑️</button>`;
@@ -680,7 +705,7 @@ async function renderHistory(){
     delBtn.onclick = async (e) => {
       e.stopPropagation();
       const hotelName = d.hotel || '(sin hotel)';
-      const auditDate = d.date || '(sin fecha)';
+      const auditDate = formatDateES(d.date) || '(sin fecha)';
       const ok = await confirmModal({
         title: 'Borrar auditoría',
         message: `¿Seguro que quieres borrar la auditoría de "${hotelName}" del ${auditDate}?\n\nEsta acción no se puede deshacer.`,
@@ -724,6 +749,35 @@ async function renderStorageIndicator(){
 async function refreshHistoryCount(){
   const all = await dbAll();
   $('#history-count').textContent = all.length ? `${all.length} auditoría${all.length===1?'':'s'} guardada${all.length===1?'':'s'}` : 'Sin auditorías guardadas';
+  updateBackupReminder(all);
+}
+
+/* --------------------- Recordatorio de copia de seguridad ---------------------
+   Las auditorías solo viven en este móvil. Si se pierde, se rompe o se borran
+   los datos del navegador, se pierde todo. Por eso avisamos en la pantalla de
+   inicio cuando hay cambios sin copia de seguridad desde hace más de 7 días.
+   ------------------------------------------------------------------------------ */
+const BACKUP_KEY = 'cor_audit_last_backup';
+const BACKUP_REMINDER_DAYS = 7;
+function getLastBackupAt(){
+  const n = Number(localStorage.getItem(BACKUP_KEY));
+  return Number.isFinite(n) ? n : 0;
+}
+function updateBackupReminder(all){
+  const el = $('#backup-reminder');
+  if (!el) return;
+  const last = getLastBackupAt();
+  const newest = all.reduce((m, a) => Math.max(m, a.savedAt || 0), 0);
+  const oldestUnsaved = all.filter(a => (a.savedAt || 0) > last)
+                           .reduce((m, a) => Math.min(m, a.savedAt || 0), Infinity);
+  const overdue = newest > last && (Date.now() - oldestUnsaved) > BACKUP_REMINDER_DAYS * 86400000;
+  el.style.display = overdue ? '' : 'none';
+  const sub = $('#backup-reminder-sub');
+  if (sub) {
+    sub.textContent = last
+      ? `Última copia: ${new Date(last).toLocaleDateString('es-ES')}. Toca para hacer una nueva.`
+      : 'Aún no has hecho ninguna. Toca para hacerla.';
+  }
 }
 
 /* --------------------- Copias de Seguridad --------------------- */
@@ -755,7 +809,10 @@ async function exportBackup() {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    // Revocar con retraso: en algunos móviles la descarga empieza después del click.
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    try { localStorage.setItem(BACKUP_KEY, String(Date.now())); } catch(_) {}
+    refreshHistoryCount();
     
     toast('Copia de seguridad exportada');
   } catch (err) {
@@ -835,12 +892,12 @@ function showSummary(){
     else if(v?.val==='no'){ no++; incidencias.push({sec:s.title, item:it.t.replace(/<[^>]+>/g,''), obs:v.obs}); }
     else if(v?.val==='na') na++;
   }));
-  const pct = total ? Math.round(si/(si+no)*100) : 0;
+  const pct = (si+no) ? Math.round(si/(si+no)*100) : 0;
   const sc = $('#summary-content');
   sc.innerHTML = `
     <div class="summary-row"><span>Hotel</span><span class="v">${escapeHtml(state.data.hotel)}</span></div>
     <div class="summary-row"><span>Auditora</span><span class="v">${escapeHtml(state.data.auditor)}</span></div>
-    <div class="summary-row"><span>Fecha</span><span class="v">${escapeHtml(state.data.date)}</span></div>
+    <div class="summary-row"><span>Fecha</span><span class="v">${escapeHtml(formatDateES(state.data.date))}</span></div>
     <div class="summary-row"><span>Conformidad</span><span class="v">${pct}%</span></div>
     <div class="summary-row"><span>Cumple (SÍ)</span><span class="v" style="color:var(--ok)">${si}</span></div>
     <div class="summary-row"><span>No conformidades</span><span class="v" style="color:var(--no)">${no}</span></div>
@@ -852,8 +909,16 @@ function showSummary(){
 }
 
 /* --------------------- Modal --------------------- */
-function openModal(id){ $('#'+id).classList.add('show'); }
-function closeModal(id){ $('#'+id).classList.remove('show'); }
+// Al abrir un modal apilamos una entrada en el historial: así el "atrás" del
+// móvil cierra el modal en vez de salir de la pantalla.
+function openModal(id){
+  $('#'+id).classList.add('show');
+  try { history.pushState({ view: state.view, modal: id }, ''); } catch(_) {}
+}
+function closeModal(id){
+  $('#'+id).classList.remove('show');
+  if (history.state && history.state.modal === id) history.back();
+}
 window.closeModal = closeModal;
 
 /* --------------------- Modal de confirmación (reemplaza confirm() del navegador) ---------
@@ -884,7 +949,9 @@ function confirmModal(opts){
     okBtn.parentNode.replaceChild(newOk, okBtn);
     cancelBtn.parentNode.replaceChild(newCancel, cancelBtn);
     
+    const onBg = (e) => { if (e.target === modal) close(false); };
     const close = (result) => {
+      modal.removeEventListener('click', onBg);
       modal.classList.remove('show');
       resolve(result);
     };
@@ -893,12 +960,7 @@ function confirmModal(opts){
     newCancel.addEventListener('click', () => close(false));
     
     // Click fuera de la caja → cancelar
-    modal.addEventListener('click', function onBg(e){
-      if (e.target === modal) {
-        modal.removeEventListener('click', onBg);
-        close(false);
-      }
-    });
+    modal.addEventListener('click', onBg);
     
     modal.classList.add('show');
   });
@@ -920,6 +982,33 @@ function hidePdfOverlay(){
   const ov = $('#pdf-overlay');
   if (!ov) return;
   ov.classList.remove('show');
+}
+
+/* --------------------- Texto seguro para el PDF ---------------------
+   Las fuentes estándar de jsPDF solo conocen el juego de caracteres WinAnsi
+   (el de Windows para español). Si una cadena contiene UN solo carácter fuera
+   de ese juego (un emoji, una flecha "→", un "✓"...), jsPDF codifica la línea
+   entera de otra forma y sale ilegible en el PDF. Por eso sustituimos esos
+   caracteres por equivalentes sencillos antes de escribir.
+   --------------------------------------------------------------------- */
+const WINANSI_EXTRA = new Set('€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ');
+const PDF_REPLACEMENTS = {
+  '→':'->', '←':'<-', '⇒':'=>', '↑':'^', '↓':'v', '✓':'OK', '✔':'OK', '✗':'X', '✘':'X', '❌':'X', '✅':'OK',
+  '≥':'>=', '≤':'<=', '≠':'!=', '½':'1/2', '−':'-', '‐':'-', '‑':'-', '′':"'", '″':'"', '\u00A0':' '
+};
+function pdfSafe(str){
+  if (str == null) return '';
+  let out = '';
+  for (const ch of String(str).normalize('NFC')) {
+    const code = ch.codePointAt(0);
+    if (ch === '\n' || ch === '\r' || ch === '\t' || (code >= 0x20 && code <= 0x7E) || (code >= 0xA0 && code <= 0xFF) || WINANSI_EXTRA.has(ch)) {
+      out += ch;
+    } else if (PDF_REPLACEMENTS[ch] !== undefined) {
+      out += PDF_REPLACEMENTS[ch];
+    }
+    // Resto (emojis, símbolos raros, selectores de variante...): se omite.
+  }
+  return out;
 }
 
 /* --------------------- Generar PDF --------------------- */
@@ -956,7 +1045,7 @@ async function _generatePDFInner(){
   let y = 0;
 
   const ensure = (need) => {
-    if(y + need > H - 18){ footer(); doc.addPage(); y = 14; header(); }
+    if(y + need > H - 18){ doc.addPage(); y = 14; header(); }
   };
 
   const header = () => {
@@ -965,14 +1054,14 @@ async function _generatePDFInner(){
     doc.setTextColor('#FFF'); doc.setFont('helvetica','bold'); doc.setFontSize(13);
     doc.text('COR OUTSOURCING — Auditoría Operativa', M, 10);
     doc.setFontSize(9); doc.setFont('helvetica','normal');
-    doc.text(state.data.hotel || '', W-M, 10, { align:'right' });
+    doc.text(pdfSafe(state.data.hotel), W-M, 10, { align:'right' });
     doc.setTextColor(DARK);
     y = 22;
   };
-  const footer = () => {
-    const page = doc.internal.getNumberOfPages();
+  // El pie se dibuja al final en todas las páginas, cuando ya sabemos el total.
+  const footer = (page, pages) => {
     doc.setFontSize(8); doc.setTextColor(MUTED);
-    doc.text(`Página ${page}`, W-M, H-7, { align:'right' });
+    doc.text(`Página ${page} de ${pages}`, W-M, H-7, { align:'right' });
     doc.text('Cor Outsourcing · uso interno', M, H-7);
     doc.setTextColor(DARK);
   };
@@ -988,15 +1077,15 @@ async function _generatePDFInner(){
   doc.setDrawColor(BORDER); doc.setLineWidth(0.2);
   doc.rect(M, y, W-2*M, 22);
   doc.setFont('helvetica','bold'); doc.text('Hotel:', M+2, y+5);
-  doc.setFont('helvetica','normal'); doc.text(state.data.hotel || '-', M+18, y+5);
+  doc.setFont('helvetica','normal'); doc.text(pdfSafe(state.data.hotel) || '-', M+18, y+5);
   doc.setFont('helvetica','bold'); doc.text('Auditora:', M+col+2, y+5);
-  doc.setFont('helvetica','normal'); doc.text(state.data.auditor || '-', M+col+22, y+5);
+  doc.setFont('helvetica','normal'); doc.text(pdfSafe(state.data.auditor) || '-', M+col+22, y+5);
   doc.setFont('helvetica','bold'); doc.text('Fecha:', M+2, y+11);
-  doc.setFont('helvetica','normal'); doc.text(state.data.date || '-', M+18, y+11);
+  doc.setFont('helvetica','normal'); doc.text(formatDateES(state.data.date) || '-', M+18, y+11);
   doc.setFont('helvetica','bold'); doc.text('Hora:', M+col+2, y+11);
   doc.setFont('helvetica','normal'); doc.text(`${state.data.start || '--:--'} / ${state.data.end || '--:--'}`, M+col+18, y+11);
   doc.setFont('helvetica','bold'); doc.text('Habitaciones revisadas:', M+2, y+17);
-  doc.setFont('helvetica','normal'); doc.text(state.data.rooms || '-', M+50, y+17);
+  doc.setFont('helvetica','normal'); doc.text(pdfSafe(state.data.rooms) || '-', M+50, y+17, { maxWidth: W-2*M-52 });
   y += 26;
 
   // Resumen
@@ -1020,76 +1109,83 @@ async function _generatePDFInner(){
 
     for(const it of sec.items){
       const v = state.data.items[it.id] || { val:'', obs:'', photos:[] };
-      const txt = it.t.replace(/<[^>]+>/g,'');
+      const photos = Array.isArray(v.photos) ? v.photos : [];
+      const obs = pdfSafe(v.obs).trim();
+      const txt = pdfSafe(it.t.replace(/<[^>]+>/g,''));
       doc.setFont('helvetica','normal'); doc.setFontSize(9.5);
       const split = doc.splitTextToSize(txt, W - 2*M - 22);
-      
-      // Calcular la altura requerida para la fila
-      let hRow = Math.max(6, split.length*4.4 + 1);
-      if(v.obs){
-        hRow += 4 + doc.splitTextToSize(v.obs, W-2*M-6).length*3.8;
-      }
-      
+      doc.setFont('helvetica','italic'); doc.setFontSize(8.8);
+      const obsSplit = obs ? doc.splitTextToSize('“'+obs+'”', W-2*M-10) : [];
+      doc.setFont('helvetica','normal'); doc.setFontSize(9.5);
+
       const photoW = 45;
       const photoH = 34;
       const gap = 4;
-      
-      if(v.photos && v.photos.length > 0){
-        const rowsCount = Math.ceil(v.photos.length / 3);
-        hRow += 2 + rowsCount * (photoH + gap);
-      }
-      
-      ensure(hRow + 2);
 
-      // estado visual
+      // Altura del texto (enunciado + observación). Las fotos se paginan aparte,
+      // fila a fila, para que un ítem con muchas fotos no se salga de la página.
+      const textH = split.length*4.4 + 0.5 + (obsSplit.length ? obsSplit.length*3.8 + 1.5 : 0);
+      ensure(textH + 4 + (photos.length ? photoH + gap + 2 : 0));
+
+      // estado visual: círculo de color con la marca dibujada (no como carácter,
+      // porque ✓ y ✗ no existen en la fuente estándar del PDF).
       const stateColor = v.val==='si'? '#1f9d55' : v.val==='no'? '#d83b3b' : v.val==='na'? '#8a8f97' : '#dddddd';
-      doc.setFillColor(stateColor); doc.circle(M+3, y+2.4, 1.8, 'F');
-      doc.setFontSize(8); doc.setTextColor('#FFF'); doc.setFont('helvetica','bold');
-      const lbl = v.val==='si'?'✓': v.val==='no'?'✗': v.val==='na'?'-':'';
-      if(lbl) doc.text(lbl, M+3, y+3.4, { align:'center' });
+      const cx = M+3, cy = y+1.6;
+      doc.setFillColor(stateColor); doc.circle(cx, cy, 1.8, 'F');
+      doc.setDrawColor('#FFFFFF'); doc.setLineWidth(0.4);
+      if (v.val === 'si') {
+        doc.line(cx-0.9, cy, cx-0.2, cy+0.7); doc.line(cx-0.2, cy+0.7, cx+1, cy-0.7);
+      } else if (v.val === 'no') {
+        doc.line(cx-0.7, cy-0.7, cx+0.7, cy+0.7); doc.line(cx-0.7, cy+0.7, cx+0.7, cy-0.7);
+      } else if (v.val === 'na') {
+        doc.line(cx-0.8, cy, cx+0.8, cy);
+      }
+      doc.setLineWidth(0.2);
       doc.setTextColor(DARK); doc.setFont('helvetica','normal'); doc.setFontSize(9.5);
 
       doc.text(split, M+7, y+2.5);
       // estado a la derecha
       doc.setFont('helvetica','bold'); doc.setFontSize(8.5);
       doc.setTextColor(stateColor==='#dddddd'?MUTED:stateColor);
-      doc.text(v.val ? v.val.toUpperCase() : '—', W-M-2, y+2.5, { align:'right' });
+      const stateTxt = { si:'SÍ', no:'NO', na:'N/A' }[v.val] || '—';
+      doc.text(stateTxt, W-M-2, y+2.5, { align:'right' });
       doc.setTextColor(DARK); doc.setFont('helvetica','normal'); doc.setFontSize(9.5);
 
       let cursor = y + split.length*4.4 + 0.5;
-      if(v.obs){
+      if(obsSplit.length){
         doc.setFont('helvetica','italic'); doc.setFontSize(8.8); doc.setTextColor(MUTED);
-        const obsSplit = doc.splitTextToSize('“'+v.obs+'”', W-2*M-10);
         doc.text(obsSplit, M+7, cursor+3.2);
         cursor += obsSplit.length*3.8 + 1.5;
         doc.setTextColor(DARK); doc.setFont('helvetica','normal'); doc.setFontSize(9.5);
       }
-      
-      // Fotos en línea
-      if(v.photos && v.photos.length > 0){
-        let row = 0;
-        let col = 0;
-        const startX = M + 7;
-        
-        v.photos.forEach((src) => {
-          if(col >= 3){
-            col = 0;
-            row++;
+
+      // Fotos, 3 por fila; si una fila no cabe, salta de página.
+      if(photos.length > 0){
+        cursor += 2;
+        for (let i = 0; i < photos.length; i += 3) {
+          if (cursor + photoH > H - 18) {
+            doc.addPage(); y = 14; header(); cursor = y;
           }
-          const px = startX + col * (photoW + gap);
-          const py = cursor + 2 + row * (photoH + gap);
-          try {
-            doc.addImage(src, 'JPEG', px, py, photoW, photoH);
-          } catch(e) {
-            console.error("Error al añadir foto en línea:", e);
-          }
-          col++;
-        });
-        
-        const rowsCount = row + 1;
-        cursor += 2 + rowsCount * (photoH + gap);
+          photos.slice(i, i+3).forEach((src, col) => {
+            const px = M + 7 + col * (photoW + gap);
+            try {
+              // Encajar la foto en su hueco sin deformarla (las verticales
+              // antes salían aplastadas).
+              let dw = photoW, dh = photoH;
+              try {
+                const props = doc.getImageProperties(src);
+                const ratio = props.width / props.height;
+                if (ratio > photoW / photoH) dh = photoW / ratio; else dw = photoH * ratio;
+              } catch(_) {}
+              doc.addImage(src, 'JPEG', px + (photoW - dw) / 2, cursor + (photoH - dh) / 2, dw, dh);
+            } catch(e) {
+              console.error("Error al añadir foto en línea:", e);
+            }
+          });
+          cursor += photoH + gap;
+        }
       }
-      
+
       y = cursor + 2;
       doc.setDrawColor('#EEE'); doc.line(M, y, W-M, y); y += 1.5;
     }
@@ -1105,7 +1201,7 @@ async function _generatePDFInner(){
 
   // Dibujar cuadro y texto dinámicamente
   doc.setFont('helvetica','normal'); doc.setFontSize(9.5);
-  const planText = state.data.plan || '';
+  const planText = pdfSafe(state.data.plan).trim();
   const planLines = planText ? doc.splitTextToSize(planText, W-2*M-6) : []; // Margen de 3mm a cada lado
   
   const lineHeight = 4.8;
@@ -1134,7 +1230,6 @@ async function _generatePDFInner(){
       
       // Si nos queda muy poco espacio en la página actual (menos de 15mm), pasamos a la siguiente
       if (remainingHeight < 15) {
-        footer();
         doc.addPage();
         y = 14;
         header();
@@ -1166,7 +1261,6 @@ async function _generatePDFInner(){
       isFirstPageOfPlan = false;
       
       if (currentLine < planLines.length) {
-        footer();
         doc.addPage();
         y = 14;
         header();
@@ -1183,11 +1277,11 @@ async function _generatePDFInner(){
     try { doc.addImage(state.data.signature, 'PNG', M, y+6, 70, 18); } catch(e){}
   }
   doc.setFont('helvetica','normal'); doc.setFontSize(9.5);
-  doc.text(state.data.auditor || 'María José Pozuelo', M, y+29);
+  doc.text(pdfSafe(state.data.auditor) || 'María José Pozuelo', M, y+29);
   
   // pies de página en todas
   const pages = doc.internal.getNumberOfPages();
-  for(let p=1;p<=pages;p++){ doc.setPage(p); footer(); }
+  for(let p=1;p<=pages;p++){ doc.setPage(p); footer(p, pages); }
 
   // Sanitizar el nombre del hotel para el archivo
   const hotelClean = (state.data.hotel || 'SinHotel').replace(/[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ]/g, '_').trim();
@@ -1203,20 +1297,40 @@ function bindUI(){
     if(dest==='audit') newAudit();
     else if(dest==='history'){ renderHistory(); goView('history'); }
     else if(dest==='info'){ goView('info'); }
+    else if(dest==='backup'){ renderHistory(); goView('history'); }
   }));
-  $('#btn-back').addEventListener('click', async () => {
-    if(state.view==='audit' && state.dirty){
-      const ok = await confirmModal({
-        title: 'Cambios sin guardar',
-        message: '¿Quieres guardar los cambios antes de salir?',
-        okText: 'Guardar',
-        cancelText: 'Salir sin guardar'
-      });
-      if(ok) await saveAudit();
+  $('#btn-back').addEventListener('click', () => {
+    // Si la vista actual está en el historial, retrocedemos con él (lo gestiona
+    // el listener de popstate). Si no, volvemos a home directamente.
+    if (history.state && history.state.view && history.state.view !== 'home') {
+      history.back();
+    } else {
+      leaveCurrentView('home');
     }
-    goView('home');
   });
-  $('#btn-save').addEventListener('click', () => saveAudit());
+
+  // Botón/gesto "atrás" del móvil.
+  try { history.replaceState({ view: 'home' }, ''); } catch(_) {}
+  window.addEventListener('popstate', e => {
+    // Si hay un modal abierto, el "atrás" solo lo cierra.
+    // Confirmación o visor de fotos abiertos: el "atrás" solo los cierra (cancelando
+    // la confirmación) y nos quedamos en la misma pantalla.
+    const confirmEl = document.querySelector('.modal-confirm.show');
+    const lb = document.getElementById('modal-lightbox');
+    const lbOpen = lb && lb.classList.contains('show');
+    if (confirmEl || lbOpen) {
+      if (confirmEl) document.getElementById('confirm-cancel').click();
+      if (lbOpen) closeLightbox();
+      try { history.pushState(e.state || { view: state.view }, ''); } catch(_) {}
+      return;
+    }
+    const openModalEl = document.querySelector('.modal.show');
+    if (openModalEl) openModalEl.classList.remove('show');
+    const target = (e.state && e.state.view) || 'home';
+    if (target === state.view) return; // solo se cerraba un modal
+    leaveCurrentView(target);
+  });
+  $('#btn-save').addEventListener('click', () => { clearTimeout(autosaveTimeout); saveAudit().catch(()=>{}); });
   $('#btn-summary').addEventListener('click', showSummary);
   $('#btn-pdf').addEventListener('click', generatePDF);
   $('#btn-pdf-modal').addEventListener('click', () => { closeModal('modal-summary'); generatePDF(); });
@@ -1248,6 +1362,11 @@ function bindUI(){
       triggerAutosave(true); // Guardar borrador de inmediato al cambiar de hotel
     });
   }
+
+  // Si la app pasa a segundo plano con texto pendiente de guardar, guardarlo ya.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPendingSave();
+  });
 
   // antes de salir
   window.addEventListener('beforeunload', e => {
@@ -1528,8 +1647,23 @@ function startChangePinFlow(){
 function updateForgotPinVisibility(){
   const link = document.getElementById('forgot-pin-link');
   if (!link) return;
-  // Solo tiene sentido en modo 'unlock'.
-  link.style.display = (pinFlow.mode === 'unlock') ? '' : 'none';
+  // En 'unlock' es "¿Olvidaste tu PIN?"; en 'change' sirve para cancelar el cambio.
+  if (pinFlow.mode === 'unlock') {
+    link.textContent = '¿Olvidaste tu PIN?';
+    link.style.display = '';
+  } else if (pinFlow.mode === 'change') {
+    link.textContent = 'Cancelar cambio de PIN';
+    link.style.display = '';
+  } else {
+    link.style.display = 'none';
+  }
+}
+
+function cancelChangePin(){
+  pinFlow.mode = 'unlock';
+  resetPinInput();
+  setLockError('');
+  hideLock();
 }
 
 async function pressPinKey(val) {
@@ -1728,7 +1862,8 @@ function bindLock(){
   if (forgotLink) {
     forgotLink.addEventListener('click', e => {
       e.preventDefault();
-      handleForgotPin();
+      if (pinFlow.mode === 'change') cancelChangePin();
+      else handleForgotPin();
     });
   }
 
