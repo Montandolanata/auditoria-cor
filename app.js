@@ -1313,10 +1313,19 @@ function bindUI(){
   try { history.replaceState({ view: 'home' }, ''); } catch(_) {}
   window.addEventListener('popstate', e => {
     // Si hay un modal abierto, el "atrás" solo lo cierra.
+    // Confirmación o visor de fotos abiertos: el "atrás" solo los cierra (cancelando
+    // la confirmación) y nos quedamos en la misma pantalla.
+    const confirmEl = document.querySelector('.modal-confirm.show');
+    const lb = document.getElementById('modal-lightbox');
+    const lbOpen = lb && lb.classList.contains('show');
+    if (confirmEl || lbOpen) {
+      if (confirmEl) document.getElementById('confirm-cancel').click();
+      if (lbOpen) closeLightbox();
+      try { history.pushState(e.state || { view: state.view }, ''); } catch(_) {}
+      return;
+    }
     const openModalEl = document.querySelector('.modal.show');
     if (openModalEl) openModalEl.classList.remove('show');
-    const lb = document.getElementById('modal-lightbox');
-    if (lb && lb.classList.contains('show')) closeLightbox();
     const target = (e.state && e.state.view) || 'home';
     if (target === state.view) return; // solo se cerraba un modal
     leaveCurrentView(target);
